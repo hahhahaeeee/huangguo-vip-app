@@ -43,6 +43,7 @@ jobs:
       - name: Generate Gradle wrapper
         run: |
           mkdir -p /tmp/gw && cd /tmp/gw
+          touch settings.gradle
           gradle wrapper --gradle-version 8.3 --distribution-type bin
           cp gradlew gradlew.bat "$GITHUB_WORKSPACE/android/"
           cp gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties "$GITHUB_WORKSPACE/android/gradle/wrapper/"
