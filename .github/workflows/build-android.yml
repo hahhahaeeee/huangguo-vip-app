@@ -1,0 +1,104 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build-android.yml'
+      - 'lib/**'
+      - 'pubspec.yaml'
+      - 'android/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.24.5
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: Set up Gradle 8.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.3'
+
+      # 仓库里没有 gradlew / gradle-wrapper.jar，先在临时目录生成再拷进来
+      - name: Generate Gradle wrapper
+        run: |
+          mkdir -p /tmp/gw && cd /tmp/gw
+          gradle wrapper --gradle-version 8.3 --distribution-type bin
+          cp gradlew gradlew.bat "$GITHUB_WORKSPACE/android/"
+          cp gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties "$GITHUB_WORKSPACE/android/gradle/wrapper/"
+          chmod +x "$GITHUB_WORKSPACE/android/gradlew"
+
+      # 自动修复上游仓库里会导致 CI 失败或 release 包无法联网的问题
+      - name: Patch Android project for CI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # 1) settings.gradle：把作者写死的本机 Flutter SDK 路径改成读 local.properties
+          p = Path('android/settings.gradle')
+          s = p.read_text(encoding='utf-8')
+          s = re.sub(
+              r'def flutterSdkPath\s*=\s*new File\(".*?"\)\.getAbsolutePath\(\)',
+              'def flutterSdkPath = { def properties = new Properties(); '
+              'file("local.properties").withInputStream { properties.load(it) }; '
+              'def v = properties.getProperty("flutter.sdk"); '
+              'assert v != null, "flutter.sdk not set in local.properties"; return v }()',
+              s, count=1)
+          p.write_text(s, encoding='utf-8')
+
+          # 2) AndroidManifest：补联网权限、允许 HTTP、中文应用名
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text(encoding='utf-8')
+          if 'android.permission.INTERNET' not in s:
+              s = s.replace(
+                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">',
+                  '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+                  '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>',
+                  1)
+          s = s.replace('android:label="huangguo_vip"', 'android:label="黄果短剧"')
+          s = s.replace('android:icon="@mipmap/ic_launcher">',
+                        'android:icon="@mipmap/ic_launcher"\n        android:usesCleartextTraffic="true">', 1)
+          p.write_text(s, encoding='utf-8')
+          print('patched ok')
+          PY
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/huangguo-vip-android-release.apk
+          ls -lh dist
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: huangguo-vip-apk
+          path: dist/huangguo-vip-android-release.apk
+          if-no-files-found: error
