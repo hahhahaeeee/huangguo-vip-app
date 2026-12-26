@@ -68,6 +68,15 @@ jobs:
               s, count=1)
           p.write_text(s, encoding='utf-8')
 
+          # 1b) build.gradle：上游模板缺了输出目录设置（导致 apk 生成在 android/app/build 下，flutter 找不到）
+          p = Path('android/build.gradle')
+          s = p.read_text(encoding='utf-8')
+          if 'rootProject.buildDir' not in s:
+              s += '\nrootProject.buildDir = "../build"\n'
+              s += 'subprojects {\n    project.buildDir = "${rootProject.buildDir}/${project.name}"\n}\n'
+              s += 'subprojects {\n    project.evaluationDependsOn(":app")\n}\n'
+              p.write_text(s, encoding='utf-8')
+
           # 2) AndroidManifest：补联网权限、允许 HTTP、中文应用名
           p = Path('android/app/src/main/AndroidManifest.xml')
           s = p.read_text(encoding='utf-8')
@@ -89,31 +98,15 @@ jobs:
         run: flutter pub get
 
       - name: Build release APK
-        id: build
-        run: |
-          set +e
-          flutter build apk --release -v > /tmp/build.log 2>&1
-          rc=$?
-          echo "=== flutter exit code: $rc ==="
-          tail -n 60 /tmp/build.log
-          echo "=== apk/aab files ==="
-          find build android -type f \( -name "*.apk" -o -name "*.aab" \) 2>/dev/null
-          echo "=== outputs tree ==="
-          ls -R build/app/outputs 2>/dev/null | head -n 80
-          exit $rc
-
-      - name: Upload build log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: /tmp/build.log
-          if-no-files-found: ignore
+        run: flutter build apk --release
 
       - name: Collect APK
         run: |
           mkdir -p dist
-          cp build/app/outputs/flutter-apk/app-release.apk dist/huangguo-vip-android-release.apk
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          if [ ! -f "$APK" ]; then APK=$(find build android -type f -name "app-release.apk" | head -n 1); fi
+          echo "APK: $APK"
+          cp "$APK" dist/huangguo-vip-android-release.apk
           ls -lh dist
 
       - name: Upload APK artifact
