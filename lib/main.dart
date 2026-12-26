@@ -1,9 +1,27 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
+
+const String kUserAgent =
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15';
+
+/// 接口备用域名，按顺序尝试，成功后记住可用的那个。
+const List<String> kApiBases = <String>[
+  'https://ctb09.ir95e08v.cc',
+  'https://huangguoai.com',
+];
+
+/// 封面 CDN 的镜像域名，某个域名打不开时自动换下一个。
+const List<String> kCoverHosts = <String>[
+  'new2.bnghgs.cn',
+  'new.bnghgs.cn',
+  'image.bnghgs.cn',
+  'pic.bnghgs.cn',
+];
 
 void main() {
   runApp(const HuangguoVIPApp());
@@ -16,12 +34,195 @@ class HuangguoVIPApp extends StatelessWidget {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: '黄果短剧 VIP版',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.amber),
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: Colors.amber,
+          brightness: Brightness.dark,
+        ),
         useMaterial3: true,
-        brightness: Brightness.dark,
       ),
       home: const HomePage(),
+    );
+  }
+}
+
+double _toDouble(dynamic v) {
+  if (v is num) return v.toDouble();
+  return double.tryParse('${v ?? ''}') ?? 0;
+}
+
+int _toInt(dynamic v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  return int.tryParse('${v ?? ''}') ?? 0;
+}
+
+bool _isTrue(dynamic v) => v == true || v == 1 || v == '1' || v == 'true';
+
+/// 简单的 API 客户端：多域名回退 + 统一请求头。
+class ApiClient {
+  ApiClient._();
+
+  static final ApiClient instance = ApiClient._();
+
+  String? _workingBase;
+
+  List<String> get _bases {
+    final b = _workingBase;
+    if (b == null) return kApiBases;
+    return <String>[b, ...kApiBases.where((e) => e != b)];
+  }
+
+  Map<String, String> _headers(String base, {bool json = false}) {
+    return <String, String>{
+      'Accept': 'application/json',
+      'User-Agent': kUserAgent,
+      'Referer': '$base/',
+      'Origin': base,
+      if (json) 'Content-Type': 'application/json',
+    };
+  }
+
+  Future<Map<String, dynamic>> getJson(String path) async {
+    Object? lastErr;
+    for (final base in _bases) {
+      try {
+        final resp = await http
+            .get(Uri.parse('$base$path'), headers: _headers(base))
+            .timeout(const Duration(seconds: 12));
+        if (resp.statusCode == 200) {
+          final data = json.decode(utf8.decode(resp.bodyBytes));
+          if (data is Map<String, dynamic>) {
+            _workingBase = base;
+            return data;
+          }
+        }
+        lastErr = 'HTTP ${resp.statusCode}';
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw Exception('请求失败: $lastErr');
+  }
+
+  Future<Map<String, dynamic>> postJson(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    Object? lastErr;
+    for (final base in _bases) {
+      try {
+        final resp = await http
+            .post(
+              Uri.parse('$base$path'),
+              headers: _headers(base, json: true),
+              body: json.encode(body),
+            )
+            .timeout(const Duration(seconds: 12));
+        if (resp.statusCode == 200) {
+          final data = json.decode(utf8.decode(resp.bodyBytes));
+          if (data is Map<String, dynamic>) {
+            _workingBase = base;
+            return data;
+          }
+        }
+        lastErr = 'HTTP ${resp.statusCode}';
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw Exception('请求失败: $lastErr');
+  }
+}
+
+/// 带镜像回退的封面图：加载失败自动换域名重试。
+class FallbackImage extends StatefulWidget {
+  const FallbackImage(
+    this.url, {
+    super.key,
+    this.fit = BoxFit.cover,
+    this.width,
+    this.height,
+  });
+
+  final String url;
+  final BoxFit fit;
+  final double? width;
+  final double? height;
+
+  @override
+  State<FallbackImage> createState() => _FallbackImageState();
+}
+
+class _FallbackImageState extends State<FallbackImage> {
+  late List<String> _candidates;
+  int _index = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _candidates = _buildCandidates(widget.url);
+  }
+
+  @override
+  void didUpdateWidget(covariant FallbackImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.url != widget.url) {
+      _candidates = _buildCandidates(widget.url);
+      _index = 0;
+    }
+  }
+
+  static List<String> _buildCandidates(String raw) {
+    final url = raw.trim();
+    if (url.isEmpty) return <String>[];
+    final uri = Uri.tryParse(url);
+    if (uri == null) return <String>[url];
+
+    final out = <String>[url];
+    if (kCoverHosts.contains(uri.host)) {
+      for (final h in kCoverHosts) {
+        if (h != uri.host) out.add(uri.replace(host: h).toString());
+      }
+    }
+    // 去掉签名参数再试一次
+    if (uri.query.isNotEmpty) {
+      out.add(uri.replace(query: '').toString());
+    }
+    return out.toSet().toList();
+  }
+
+  Widget _placeholder() {
+    return Container(
+      color: Colors.grey[800],
+      alignment: Alignment.center,
+      child: const Icon(Icons.movie_creation_outlined, color: Colors.white54),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_candidates.isEmpty) return _placeholder();
+    return Image.network(
+      _candidates[_index],
+      fit: widget.fit,
+      width: widget.width,
+      height: widget.height,
+      headers: const <String, String>{
+        'User-Agent': kUserAgent,
+        'Referer': 'https://huangguoai.com/',
+      },
+      errorBuilder: (context, error, stackTrace) {
+        if (_index < _candidates.length - 1) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && _index < _candidates.length - 1) {
+              setState(() => _index++);
+            }
+          });
+        }
+        return _placeholder();
+      },
     );
   }
 }
@@ -36,16 +237,13 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final List<Map<String, dynamic>> _dramas = [];
   bool _loading = true;
+  bool _loadingMore = false;
+  String? _error;
   int _currentPage = 1;
-  final int _totalPages = 144;
+  int _totalPages = 1;
   String _filterStatus = 'all';
   String _filterSort = 'hot';
   bool _isVIP = true;
-
-  final List<String> _apiBases = [
-    'https://huangguoai.com',
-    'https://ctb09.ir95e08v.cc',
-  ];
 
   @override
   void initState() {
@@ -56,65 +254,95 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _loadVIPStatus() async {
     final prefs = await SharedPreferences.getInstance();
-    setState(() {
-      _isVIP = prefs.getBool('isVIP') ?? true;
-    });
+    if (!mounted) return;
+    setState(() => _isVIP = prefs.getBool('isVIP') ?? true);
   }
 
-  Future<void> _loadDramas() async {
-    setState(() => _loading = true);
+  Future<void> _loadDramas({bool append = false}) async {
+    setState(() {
+      if (append) {
+        _loadingMore = true;
+      } else {
+        _loading = true;
+        _error = null;
+      }
+    });
 
-    for (final apiBase in _apiBases) {
-      try {
-        final params = <String, String>{
-          'page': _currentPage.toString(),
-          if (_filterSort == 'hot') 'sort': 'hot',
-          if (_filterSort == 'new') 'sort': 'new',
-          if (_filterStatus == 'completed') 'is_finished': '1',
-          if (_filterStatus == 'unfinished') 'is_finished': '0',
-        };
+    try {
+      final params = <String, String>{
+        'page': _currentPage.toString(),
+        if (_filterSort == 'hot') 'sort': 'hot',
+        if (_filterSort == 'new') 'sort': 'new',
+        if (_filterStatus == 'completed') 'is_finished': '1',
+        if (_filterStatus == 'unfinished') 'is_finished': '0',
+      };
+      final query = params.entries
+          .map((e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+          .join('&');
 
-        final uri = Uri.parse('$apiBase/api/videos').replace(queryParameters: params);
-        final response = await http.get(
-          uri,
-          headers: {
-            'Accept': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
-          },
-        ).timeout(const Duration(seconds: 10));
+      final resp = await ApiClient.instance.getJson('/api/videos?$query');
+      final data = resp['data'] as Map<String, dynamic>?;
+      final items = (data?['items'] as List<dynamic>?) ?? const <dynamic>[];
+      final pagination = data?['pagination'] as Map<String, dynamic>?;
+      final pages = _toInt(pagination?['pages']);
 
-        if (response.statusCode == 200) {
-          final data = json.decode(response.body);
-          if (data['status'] == 1 && data['data'] != null) {
-            final items = data['data']['items'] as List<dynamic>?;
-            if (items != null) {
-              setState(() {
-                _dramas.clear();
-                for (final item in items) {
-                  _dramas.add({
-                    'id': item['id'],
-                    'title': item['title'] ?? '',
-                    'cover': item['cover'] ?? '',
-                    'score': (item['score'] ?? 0).toDouble(),
-                    'episodes': item['episode_count'] ?? 1,
-                    'isFinished': item['is_finished'] == true || item['is_finished'] == 1,
-                    'tags': item['tags'] ?? [],
-                    'desc': item['description'] ?? '',
-                  });
-                }
-                _loading = false;
-              });
-              return;
-            }
-          }
+      final parsed = items
+          .whereType<Map<String, dynamic>>()
+          .map((item) => <String, dynamic>{
+                'id': _toInt(item['id']),
+                'title': '${item['title'] ?? ''}',
+                'cover': '${item['cover'] ?? ''}',
+                'score': _toDouble(item['score']),
+                'episodes': _toInt(
+                    item['episode_count'] ?? item['total_episodes'] ?? 1),
+                'isFinished': _isTrue(item['is_finished']),
+                'tags': item['tags'] ?? const <dynamic>[],
+                'desc': '${item['description'] ?? ''}',
+              })
+          .toList();
+
+      if (!mounted) return;
+      setState(() {
+        if (append) {
+          _dramas.addAll(parsed);
+        } else {
+          _dramas
+            ..clear()
+            ..addAll(parsed);
         }
-      } catch (e) {
-        print('API error: $e');
-        continue;
+        _totalPages = pages > 0 ? pages : _currentPage;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        if (append) {
+          if (_currentPage > 1) _currentPage--;
+        } else {
+          _dramas.clear();
+          _error = '加载失败，请检查网络后重试';
+        }
+      });
+      if (append) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('加载更多失败，请重试')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          _loadingMore = false;
+        });
       }
     }
+  }
 
-    setState(() => _loading = false);
+  void _loadMore() {
+    if (_loadingMore || _currentPage >= _totalPages) return;
+    _currentPage++;
+    _loadDramas(append: true);
   }
 
   @override
@@ -157,43 +385,76 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : GridView.builder(
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: 3,
-                childAspectRatio: 3 / 4,
-                crossAxisSpacing: 8,
-                mainAxisSpacing: 8,
-              ),
-              padding: const EdgeInsets.all(8),
-              itemCount: _dramas.length + (_currentPage < _totalPages ? 1 : 0),
-              itemBuilder: (context, index) {
-                if (index == _dramas.length) {
-                  return Center(
-                    child: ElevatedButton(
-                      onPressed: () {
-                        setState(() {
-                          _currentPage++;
-                        });
-                        _loadDramas();
-                      },
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_dramas.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              _error != null ? Icons.cloud_off : Icons.video_library_outlined,
+              size: 48,
+              color: Colors.white54,
+            ),
+            const SizedBox(height: 12),
+            Text(_error ?? '暂无内容'),
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: () {
+                _currentPage = 1;
+                _loadDramas();
+              },
+              child: const Text('重新加载'),
+            ),
+          ],
+        ),
+      );
+    }
+    return RefreshIndicator(
+      onRefresh: () {
+        _currentPage = 1;
+        return _loadDramas();
+      },
+      child: GridView.builder(
+        physics: const AlwaysScrollableScrollPhysics(),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3,
+          childAspectRatio: 3 / 4.6,
+          crossAxisSpacing: 8,
+          mainAxisSpacing: 8,
+        ),
+        padding: const EdgeInsets.all(8),
+        itemCount: _dramas.length + (_currentPage < _totalPages ? 1 : 0),
+        itemBuilder: (context, index) {
+          if (index == _dramas.length) {
+            return Center(
+              child: _loadingMore
+                  ? const CircularProgressIndicator()
+                  : ElevatedButton(
+                      onPressed: _loadMore,
                       child: const Text('加载更多'),
                     ),
-                  );
-                }
-                final drama = _dramas[index];
-                return DramaCard(
-                  drama: drama,
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (context) => DetailPage(dramaId: drama['id']),
-                    ),
-                  ),
-                );
-              },
+            );
+          }
+          final drama = _dramas[index];
+          return DramaCard(
+            drama: drama,
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (context) => DetailPage(dramaId: drama['id'] as int),
+              ),
             ),
+          );
+        },
+      ),
     );
   }
 
@@ -276,10 +537,10 @@ class _HomePageState extends State<HomePage> {
 }
 
 class DramaCard extends StatelessWidget {
+  const DramaCard({super.key, required this.drama, required this.onTap});
+
   final Map<String, dynamic> drama;
   final VoidCallback onTap;
-
-  const DramaCard({super.key, required this.drama, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -291,15 +552,9 @@ class DramaCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
-              child: Image.network(
-                drama['cover'],
-                fit: BoxFit.cover,
-                errorBuilder: (context, error, stackTrace) {
-                  return Container(
-                    color: Colors.grey[800],
-                    child: const Center(child: Icon(Icons.error)),
-                  );
-                },
+              child: SizedBox(
+                width: double.infinity,
+                child: FallbackImage('${drama['cover'] ?? ''}'),
               ),
             ),
             Padding(
@@ -308,29 +563,45 @@ class DramaCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    drama['title'],
+                    '${drama['title'] ?? ''}',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
                   ),
                   const SizedBox(height: 4),
                   Row(
                     children: [
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 4,
+                          vertical: 2,
+                        ),
                         decoration: BoxDecoration(
                           color: Colors.amber,
                           borderRadius: BorderRadius.circular(4),
                         ),
                         child: Text(
-                          drama['score'].toStringAsFixed(1),
-                          style: const TextStyle(fontSize: 10, color: Colors.black),
+                          (drama['score'] as double).toStringAsFixed(1),
+                          style: const TextStyle(
+                            fontSize: 10,
+                            color: Colors.black,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        drama['isFinished'] ? '全${drama['episodes']}集' : '更新至${drama['episodes']}集',
-                        style: const TextStyle(fontSize: 10, color: Colors.grey),
+                      Expanded(
+                        child: Text(
+                          drama['isFinished'] == true
+                              ? '全${drama['episodes']}集'
+                              : '更新至${drama['episodes']}集',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style:
+                              const TextStyle(fontSize: 10, color: Colors.grey),
+                        ),
                       ),
                     ],
                   ),
@@ -345,9 +616,9 @@ class DramaCard extends StatelessWidget {
 }
 
 class DetailPage extends StatefulWidget {
-  final int dramaId;
-
   const DetailPage({super.key, required this.dramaId});
+
+  final int dramaId;
 
   @override
   State<DetailPage> createState() => _DetailPageState();
@@ -355,8 +626,9 @@ class DetailPage extends StatefulWidget {
 
 class _DetailPageState extends State<DetailPage> {
   Map<String, dynamic>? _drama;
-  List<int> _episodes = [];
+  List<int> _episodes = <int>[];
   bool _loading = true;
+  String? _error;
 
   @override
   void initState() {
@@ -365,53 +637,50 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _loadDetail() async {
-    setState(() => _loading = true);
-
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
-      final response = await http.get(
-        Uri.parse('https://huangguoai.com/video/${widget.dramaId}/'),
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15',
-        },
-      ).timeout(const Duration(seconds: 10));
+      final resp = await ApiClient.instance.getJson('/api/videos/${widget.dramaId}');
+      final data = resp['data'] as Map<String, dynamic>?;
+      if (data == null) throw Exception('no data');
 
-      if (response.statusCode == 200) {
-        final html = response.body;
-        final match = RegExp(r'<script[^>]*id="videoInitialData"[^>]*>(.*?)</script>')
-            .firstMatch(html);
-        if (match != null) {
-          final jsonStr = match.group(1)!;
-          final data = json.decode(jsonStr);
-          final tracking = data['tracking'] as Map<String, dynamic>?;
-          final totalEp = tracking?['total_episode'] ?? 1;
-          final epPlaySrcs = data['epPlaySrcs'] as Map<String, dynamic>?;
-          final availableEps = epPlaySrcs?.keys.length ?? 0;
-          final isFinished = availableEps >= totalEp || data['is_finished'] == true;
-
-          setState(() {
-            _drama = {
-              'id': widget.dramaId,
-              'title': data['title'] ?? '',
-              'cover': data['posterSrc'] ?? '',
-              'desc': data['description'] ?? '',
-              'tags': data['tags'] ?? [],
-              'totalEpisodes': totalEp,
-              'availableEpisodes': availableEps,
-              'isFinished': isFinished,
-              'epPlaySrcs': epPlaySrcs ?? {},
-              'score': data['score'] ?? 0,
-            };
-            _episodes = (epPlaySrcs?.keys ?? [])
-                .map((e) => int.parse(e.toString()))
-                .toList()
-              ..sort();
-            _loading = false;
-          });
+      final epSet = <int>{};
+      for (final e in (data['episodes'] as List<dynamic>? ?? const <dynamic>[])) {
+        if (e is Map) {
+          final n = _toInt(e['ep_num'] ?? e['episode'] ?? e['number']);
+          if (n > 0) epSet.add(n);
         }
       }
+      final total = _toInt(data['total_episodes'] ?? data['episode_count']);
+      if (epSet.isEmpty && total > 0) {
+        epSet.addAll(List<int>.generate(total, (i) => i + 1));
+      }
+      final list = epSet.toList()..sort();
+
+      if (!mounted) return;
+      setState(() {
+        _drama = <String, dynamic>{
+          'id': widget.dramaId,
+          'title': '${data['title'] ?? ''}',
+          'cover': '${data['cover'] ?? ''}',
+          'desc': '${data['description'] ?? ''}',
+          'tags': data['tags'] ?? const <dynamic>[],
+          'totalEpisodes': total > 0 ? total : list.length,
+          'availableEpisodes': list.length,
+          'isFinished': _isTrue(data['is_finished']),
+          'score': _toDouble(data['score']),
+        };
+        _episodes = list;
+        _loading = false;
+      });
     } catch (e) {
-      print('Detail error: $e');
-      setState(() => _loading = false);
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '详情加载失败，请检查网络后重试';
+      });
     }
   }
 
@@ -419,105 +688,155 @@ class _DetailPageState extends State<DetailPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(_drama?['title'] ?? '加载中...'),
+        title: Text(
+          _drama?['title']?.toString() ?? '加载中...',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _drama == null
-              ? const Center(child: Text('加载失败'))
-              : SingleChildScrollView(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Image.network(_drama!['cover']),
-                      Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              _drama!['title'],
-                              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 8),
-                            Row(
-                              children: [
-                                Text(
-                                  _drama!['isFinished'] ? '已完结' : '连载中',
-                                  style: const TextStyle(color: Colors.amber),
-                                ),
-                                const SizedBox(width: 16),
-                                Text(
-                                  _drama!['isFinished']
-                                      ? '全${_drama!['totalEpisodes']}集'
-                                      : '更新至${_drama!['availableEpisodes']}集',
-                                ),
-                                const SizedBox(width: 16),
-                                Text('${_drama!['score']}分'),
-                              ],
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: (_drama!['tags'] as List<dynamic>)
-                                  .map((tag) => Chip(
-                                        label: Text(tag.toString()),
-                                        backgroundColor: Colors.amber.withOpacity(0.2),
-                                      ))
-                                  .toList(),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(_drama!['desc']),
-                            const SizedBox(height: 24),
-                            const Text(
-                              '剧集列表',
-                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                            ),
-                            const SizedBox(height: 8),
-                            Wrap(
-                              spacing: 8,
-                              runSpacing: 8,
-                              children: _episodes
-                                  .map((ep) => ElevatedButton(
-                                        onPressed: () => Navigator.push(
-                                          context,
-                                          MaterialPageRoute(
-                                            builder: (context) => PlayerPage(
-                                              dramaId: widget.dramaId,
-                                              episode: ep,
-                                              epPlaySrcs: _drama!['epPlaySrcs'],
-                                              dramaTitle: _drama!['title'],
-                                            ),
-                                          ),
-                                        ),
-                                        child: Text('第$ep集'),
-                                      ))
-                                  .toList(),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
+      body: _buildBody(),
+    );
+  }
+
+  Widget _buildBody() {
+    if (_loading) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_error != null || _drama == null) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.cloud_off, size: 48, color: Colors.white54),
+            const SizedBox(height: 12),
+            Text(_error ?? '加载失败'),
+            const SizedBox(height: 16),
+            ElevatedButton(
+              onPressed: _loadDetail,
+              child: const Text('重试'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final drama = _drama!;
+    final tags = drama['tags'] as List<dynamic>;
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: double.infinity,
+            height: 240,
+            child: FallbackImage(
+              '${drama['cover'] ?? ''}',
+              fit: BoxFit.contain,
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${drama['title'] ?? ''}',
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.bold,
                   ),
                 ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Text(
+                      drama['isFinished'] == true ? '已完结' : '连载中',
+                      style: const TextStyle(color: Colors.amber),
+                    ),
+                    const SizedBox(width: 16),
+                    Text(
+                      drama['isFinished'] == true
+                          ? '全${drama['totalEpisodes']}集'
+                          : '更新至${drama['availableEpisodes']}集',
+                    ),
+                    const SizedBox(width: 16),
+                    Text('${(drama['score'] as double).toStringAsFixed(1)}分'),
+                  ],
+                ),
+                if (tags.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: tags
+                        .map(
+                          (tag) => Chip(
+                            label: Text(
+                              tag is Map
+                                  ? '${tag['name'] ?? tag['title'] ?? tag}'
+                                  : tag.toString(),
+                            ),
+                            backgroundColor: Colors.amber.withOpacity(0.2),
+                          ),
+                        )
+                        .toList(),
+                  ),
+                ],
+                const SizedBox(height: 16),
+                Text('${drama['desc'] ?? ''}'),
+                const SizedBox(height: 24),
+                Text(
+                  '剧集列表（${_episodes.length}）',
+                  style: const TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_episodes.isEmpty)
+                  const Text('暂无可播放的剧集')
+                else
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: _episodes
+                        .map(
+                          (ep) => ElevatedButton(
+                            onPressed: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (context) => PlayerPage(
+                                  dramaId: widget.dramaId,
+                                  episode: ep,
+                                  dramaTitle: '${drama['title'] ?? ''}',
+                                ),
+                              ),
+                            ),
+                            child: Text('第$ep集'),
+                          ),
+                        )
+                        .toList(),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
 
 class PlayerPage extends StatefulWidget {
-  final int dramaId;
-  final int episode;
-  final Map<String, dynamic> epPlaySrcs;
-  final String dramaTitle;
-
   const PlayerPage({
     super.key,
     required this.dramaId,
     required this.episode,
-    required this.epPlaySrcs,
     required this.dramaTitle,
   });
+
+  final int dramaId;
+  final int episode;
+  final String dramaTitle;
 
   @override
   State<PlayerPage> createState() => _PlayerPageState();
@@ -526,6 +845,7 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   VideoPlayerController? _controller;
   bool _loading = true;
+  String? _error;
   Timer? _timer;
 
   @override
@@ -536,44 +856,78 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _initPlayer() async {
-    final videoUrl = widget.epPlaySrcs[widget.episode.toString()] as String?;
-    if (videoUrl == null) {
-      setState(() => _loading = false);
-      return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    final old = _controller;
+    _controller = null;
+    if (old != null) {
+      await old.dispose();
     }
 
-    _controller = VideoPlayerController.networkUrl(Uri.parse(videoUrl));
-    await _controller!.initialize();
-    await _controller!.play();
+    try {
+      final resp = await ApiClient.instance.postJson(
+        '/api/videos/${widget.dramaId}/episodes/${widget.episode}/playback',
+        <String, dynamic>{},
+      );
+      final data = resp['data'] as Map<String, dynamic>?;
+      final streams = data?['streams'] as Map<String, dynamic>?;
+      final url = '${streams?['main'] ?? streams?['preview'] ?? data?['video_url'] ?? ''}'
+          .trim();
+      if (url.isEmpty) throw Exception('未获取到播放地址');
 
-    // 恢复上次进度
-    final prefs = await SharedPreferences.getInstance();
-    final savedTime = prefs.getDouble('progress_${widget.dramaId}_${widget.episode}');
-    if (savedTime != null && savedTime > 0) {
-      _controller!.seekTo(Duration(seconds: savedTime.toInt()));
+      final controller = VideoPlayerController.networkUrl(
+        Uri.parse(url),
+        httpHeaders: const <String, String>{
+          'User-Agent': kUserAgent,
+          'Referer': 'https://huangguoai.com/',
+        },
+      );
+      await controller.initialize();
+      await controller.play();
+
+      final prefs = await SharedPreferences.getInstance();
+      final savedTime =
+          prefs.getDouble('progress_${widget.dramaId}_${widget.episode}');
+      if (savedTime != null && savedTime > 0) {
+        await controller.seekTo(Duration(seconds: savedTime.toInt()));
+      }
+
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+      setState(() {
+        _controller = controller;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '视频加载失败，请检查网络后重试\n$e';
+      });
     }
-
-    setState(() => _loading = false);
   }
 
   void _startProgressTimer() {
-    _timer = Timer.periodic(const Duration(seconds: 5), (timer) {
-      if (_controller != null && _controller!.value.isInitialized) {
-        _saveProgress();
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) {
+      final c = _controller;
+      if (c != null && c.value.isInitialized) {
+        _saveProgress(c);
       }
     });
   }
 
-  Future<void> _saveProgress() async {
-    if (_controller != null) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setDouble(
-        'progress_${widget.dramaId}_${widget.episode}',
-        _controller!.value.position.inSeconds.toDouble(),
-      );
-      await prefs.setInt('last_drama_id', widget.dramaId);
-      await prefs.setInt('last_episode', widget.episode);
-    }
+  Future<void> _saveProgress(VideoPlayerController c) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(
+      'progress_${widget.dramaId}_${widget.episode}',
+      c.value.position.inSeconds.toDouble(),
+    );
+    await prefs.setInt('last_drama_id', widget.dramaId);
+    await prefs.setInt('last_episode', widget.episode);
   }
 
   @override
@@ -585,48 +939,79 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    final c = _controller;
     return Scaffold(
       appBar: AppBar(
-        title: Text('${widget.dramaTitle} - 第${widget.episode}集'),
+        title: Text(
+          '${widget.dramaTitle} - 第${widget.episode}集',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                AspectRatio(
-                  aspectRatio: _controller!.value.aspectRatio,
-                  child: VideoPlayer(_controller!),
-                ),
-                VideoProgressIndicator(_controller!, allowScrubbing: true),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: [
-                    IconButton(
-                      icon: const Icon(Icons.replay_10),
-                      onPressed: () => _controller!.seekTo(
-                        _controller!.value.position - const Duration(seconds: 10),
-                      ),
+          : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.error_outline,
+                            size: 48, color: Colors.white54),
+                        const SizedBox(height: 12),
+                        Text(_error!, textAlign: TextAlign.center),
+                        const SizedBox(height: 16),
+                        ElevatedButton(
+                          onPressed: _initPlayer,
+                          child: const Text('重试'),
+                        ),
+                      ],
                     ),
-                    IconButton(
-                      icon: Icon(_controller!.value.isPlaying ? Icons.pause : Icons.play_arrow),
-                      onPressed: () {
-                        setState(() {
-                          _controller!.value.isPlaying
-                              ? _controller!.pause()
-                              : _controller!.play();
-                        });
-                      },
+                  ),
+                )
+              : c == null
+                  ? const Center(child: Text('播放器未就绪'))
+                  : Column(
+                      children: [
+                        AspectRatio(
+                          aspectRatio: c.value.aspectRatio > 0
+                              ? c.value.aspectRatio
+                              : 16 / 9,
+                          child: VideoPlayer(c),
+                        ),
+                        VideoProgressIndicator(c, allowScrubbing: true),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                          children: [
+                            IconButton(
+                              icon: const Icon(Icons.replay_10),
+                              onPressed: () => c.seekTo(
+                                c.value.position - const Duration(seconds: 10),
+                              ),
+                            ),
+                            IconButton(
+                              icon: Icon(
+                                c.value.isPlaying
+                                    ? Icons.pause
+                                    : Icons.play_arrow,
+                              ),
+                              onPressed: () {
+                                setState(() {
+                                  c.value.isPlaying ? c.pause() : c.play();
+                                });
+                              },
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.forward_10),
+                              onPressed: () => c.seekTo(
+                                c.value.position + const Duration(seconds: 10),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
-                    IconButton(
-                      icon: const Icon(Icons.forward_10),
-                      onPressed: () => _controller!.seekTo(
-                        _controller!.value.position + const Duration(seconds: 10),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
     );
   }
 }
@@ -639,7 +1024,7 @@ class HistoryPage extends StatefulWidget {
 }
 
 class _HistoryPageState extends State<HistoryPage> {
-  List<Map<String, dynamic>> _history = [];
+  List<Map<String, dynamic>> _history = <Map<String, dynamic>>[];
 
   @override
   void initState() {
@@ -651,11 +1036,11 @@ class _HistoryPageState extends State<HistoryPage> {
     final prefs = await SharedPreferences.getInstance();
     final lastDramaId = prefs.getInt('last_drama_id');
     final lastEpisode = prefs.getInt('last_episode');
-
+    if (!mounted) return;
     if (lastDramaId != null && lastEpisode != null) {
       setState(() {
-        _history = [
-          {
+        _history = <Map<String, dynamic>>[
+          <String, dynamic>{
             'dramaId': lastDramaId,
             'episode': lastEpisode,
           }
@@ -676,6 +1061,7 @@ class _HistoryPageState extends State<HistoryPage> {
               final prefs = await SharedPreferences.getInstance();
               await prefs.remove('last_drama_id');
               await prefs.remove('last_episode');
+              if (!mounted) return;
               setState(() => _history.clear());
             },
           ),
@@ -693,7 +1079,8 @@ class _HistoryPageState extends State<HistoryPage> {
                   onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (context) => DetailPage(dramaId: item['dramaId']),
+                      builder: (context) =>
+                          DetailPage(dramaId: item['dramaId'] as int),
                     ),
                   ),
                 );
