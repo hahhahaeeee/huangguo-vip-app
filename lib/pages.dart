@@ -1790,13 +1790,24 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage> {
+  static const List<String> _qualities = <String>['main', 'hevc'];
+  static const List<double> _speeds = <double>[0.75, 1.0, 1.25, 1.5, 2.0];
+
   VideoPlayerController? _controller;
   bool _loading = true;
   String? _error;
   Timer? _timer;
+  Timer? _hideControlsTimer;
   List<int> _episodes = <int>[];
   int _index = 0;
   bool _advancing = false;
+  Map<String, String> _streams = <String, String>{};
+  String _quality = 'main';
+  double _speed = 1.0;
+  bool _fullscreen = false;
+  bool _controlsVisible = true;
+  bool _fitCover = false;
+  int _loadToken = 0;
 
   int get _currentEpisode =>
       _episodes.isNotEmpty ? _episodes[_index] : widget.episode;
@@ -1813,55 +1824,126 @@ class _PlayerPageState extends State<PlayerPage> {
       i = 0;
     }
     _index = i;
-    _initPlayer();
+    _bootstrap();
     _startProgressTimer();
   }
 
-  Future<void> _initPlayer() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
+  Future<void> _bootstrap() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _quality = prefs.getString('player_quality_v1') ?? 'main';
+      _speed = prefs.getDouble('player_speed_v1') ?? 1.0;
+    } catch (_) {}
+    if (!mounted) return;
+    await _initPlayer(refetch: true);
+  }
+
+  Future<void> _initPlayer({bool refetch = true, double? resumeAt}) async {
+    final token = ++_loadToken;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
     final old = _controller;
     _controller = null;
     if (old != null) {
       old.removeListener(_onPlayerValue);
-      await old.dispose();
+      try {
+        await old.dispose();
+      } catch (_) {}
     }
+    if (!mounted) return;
     final ep = _currentEpisode;
-
     try {
-      final resp = await ApiClient.instance.postJson(
-        '/api/videos/${widget.dramaId}/episodes/$ep/playback',
-        <String, dynamic>{},
-      );
-      final data = resp['data'] as Map<String, dynamic>?;
-      final streams = data?['streams'] as Map<String, dynamic>?;
-      final url =
-          '${streams?['main'] ?? streams?['preview'] ?? data?['video_url'] ?? ''}'
-              .trim();
-      if (url.isEmpty) throw Exception('未获取到播放地址');
+      if (refetch || _streams.isEmpty) {
+        final resp = await ApiClient.instance.postJson(
+          '/api/videos/${widget.dramaId}/episodes/$ep/playback',
+          <String, dynamic>{},
+        );
+        final data = resp['data'] as Map<String, dynamic>?;
+        final streams = data?['streams'] as Map<String, dynamic>?;
+        final parsed = <String, String>{};
+        if (streams != null) {
+          for (final q in _qualities) {
+            final u = '${streams[q] ?? ''}'.trim();
+            if (u.isNotEmpty) parsed[q] = u;
+          }
+        }
+        final fallback = '${data?['video_url'] ?? ''}'.trim();
+        if (parsed.isEmpty && fallback.isNotEmpty) parsed['main'] = fallback;
+        _streams = parsed;
+      }
+      if (_streams.isEmpty) throw Exception('未获取到播放地址');
+      if (!_streams.containsKey(_quality)) _quality = _streams.keys.first;
 
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(url),
-        httpHeaders: const <String, String>{
-          'User-Agent': kUserAgent,
-          'Referer': 'https://huangguoai.com/',
-        },
-      );
-      await controller.initialize();
-      await controller.play();
-
-      final prefs = await SharedPreferences.getInstance();
-      final savedTime =
-          prefs.getDouble('progress_${widget.dramaId}_$ep');
-      if (savedTime != null && savedTime > 0) {
+      var startAt = resumeAt ?? 0.0;
+      if (resumeAt == null) {
         try {
-          await controller.seekTo(Duration(seconds: savedTime.toInt()));
+          final prefs = await SharedPreferences.getInstance();
+          startAt = prefs.getDouble('progress_${widget.dramaId}_$ep') ?? 0.0;
         } catch (_) {}
       }
 
-      if (!mounted) {
+      try {
+        await _startController(_streams[_quality]!, startAt, token);
+      } catch (e) {
+        if (_quality == 'hevc' && _streams.containsKey('main')) {
+          _quality = 'main';
+          await _saveQuality();
+          if (mounted && token == _loadToken) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('H.265 播放失败，已自动切回 H.264 原画'),
+              ),
+            );
+          }
+          await _startController(_streams['main']!, startAt, token);
+        } else {
+          rethrow;
+        }
+      }
+    } catch (e) {
+      if (!mounted || token != _loadToken) return;
+      setState(() {
+        _loading = false;
+        _error = '视频加载失败，请检查网络后重试\n$e';
+      });
+    }
+  }
+
+  Future<void> _startController(
+    String url,
+    double startSeconds,
+    int token,
+  ) async {
+    final controller = VideoPlayerController.networkUrl(
+      Uri.parse(url),
+      httpHeaders: const <String, String>{
+        'User-Agent': kUserAgent,
+        'Referer': 'https://huangguoai.com/',
+      },
+    );
+    try {
+      await controller.initialize().timeout(const Duration(seconds: 25));
+      if (!mounted || token != _loadToken) {
+        await controller.dispose();
+        return;
+      }
+      await controller.setPlaybackSpeed(_speed);
+      if (startSeconds > 0) {
+        final dur = controller.value.duration;
+        if (dur > Duration.zero && startSeconds < dur.inSeconds - 3) {
+          try {
+            await controller.seekTo(
+              Duration(seconds: startSeconds.round()),
+            );
+          } catch (_) {}
+        }
+      }
+      await controller.play();
+      if (!mounted || token != _loadToken) {
         await controller.dispose();
         return;
       }
@@ -1869,14 +1951,69 @@ class _PlayerPageState extends State<PlayerPage> {
       setState(() {
         _controller = controller;
         _loading = false;
+        _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = '视频加载失败，请检查网络后重试\n$e';
-      });
+      try {
+        await controller.dispose();
+      } catch (_) {}
+      rethrow;
     }
+  }
+
+  Future<void> _saveQuality() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('player_quality_v1', _quality);
+    } catch (_) {}
+  }
+
+  Future<void> _switchQuality(String q) async {
+    if (q == _quality) return;
+    if (!_streams.containsKey(q)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前剧集暂未提供 H.265 转码，只有 H.264 原画')),
+      );
+      return;
+    }
+    final pos = _controller?.value.position.inSeconds.toDouble() ?? 0.0;
+    _quality = q;
+    await _saveQuality();
+    if (!mounted) return;
+    await _initPlayer(refetch: false, resumeAt: pos);
+  }
+
+  Future<void> _setSpeed(double v) async {
+    _speed = v;
+    if (mounted) setState(() {});
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble('player_speed_v1', v);
+    } catch (_) {}
+    try {
+      await _controller?.setPlaybackSpeed(v);
+    } catch (_) {}
+  }
+
+  String _qualityLabel(String q) {
+    if (q == 'hevc') return 'H.265 省流';
+    if (q == 'main') return 'H.264 原画';
+    return q;
+  }
+
+  String _formatSpeed(double v) {
+    if (v == v.roundToDouble()) return '${v.toStringAsFixed(1)}x';
+    return '${v}x';
+  }
+
+  String _fmtDuration(Duration d) {
+    final total = d.inSeconds < 0 ? 0 : d.inSeconds;
+    final h = total ~/ 3600;
+    final m = (total % 3600) ~/ 60;
+    final s = total % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
   }
 
   void _onPlayerValue() {
@@ -1893,13 +2030,161 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _nextEpisode() async {
-    if (_index >= _episodes.length - 1) {
+    if (_index >= _episodes.length - 1 || _loading) {
       _advancing = false;
       return;
     }
+    _streams = <String, String>{};
     setState(() => _index++);
-    await _initPlayer();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('正在播放第$_currentEpisode集'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+    await _initPlayer(refetch: true);
     _advancing = false;
+  }
+
+  void _togglePlay(VideoPlayerController c) {
+    if (c.value.isPlaying) {
+      c.pause();
+    } else {
+      c.play();
+    }
+    if (_fullscreen) _scheduleHideControls();
+  }
+
+  void _scheduleHideControls() {
+    _hideControlsTimer?.cancel();
+    _hideControlsTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && _fullscreen) {
+        setState(() => _controlsVisible = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    if (!_fullscreen) return;
+    setState(() => _controlsVisible = !_controlsVisible);
+    if (_controlsVisible) _scheduleHideControls();
+  }
+
+  Future<void> _enterFullscreen() async {
+    setState(() {
+      _fullscreen = true;
+      _controlsVisible = true;
+    });
+    await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    _scheduleHideControls();
+  }
+
+  Future<void> _exitFullscreen() async {
+    _hideControlsTimer?.cancel();
+    if (mounted) {
+      setState(() {
+        _fullscreen = false;
+        _controlsVisible = true;
+      });
+    }
+    await SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+      DeviceOrientation.portraitUp,
+    ]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
+  void _showQualitySheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                '清晰度',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            ListTile(
+              leading: Icon(
+                _quality == 'main'
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_off,
+              ),
+              title: const Text('H.264 原画（码率最高，推荐）'),
+              subtitle: const Text('兼容性最好，所有剧集都可用'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _switchQuality('main');
+              },
+            ),
+            ListTile(
+              enabled: _streams.containsKey('hevc'),
+              leading: Icon(
+                _quality == 'hevc'
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_off,
+              ),
+              title: const Text('H.265（HEVC 省流）'),
+              subtitle: Text(
+                _streams.containsKey('hevc')
+                    ? '同等分辨率下更省流量，部分剧集提供'
+                    : '当前剧集暂无 H.265 转码',
+              ),
+              onTap: _streams.containsKey('hevc')
+                  ? () {
+                      Navigator.pop(ctx);
+                      _switchQuality('hevc');
+                    }
+                  : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _showSpeedSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const ListTile(
+              title: Text(
+                '播放倍速',
+                style: TextStyle(fontWeight: FontWeight.bold),
+              ),
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: _speeds
+                  .map(
+                    (v) => ChoiceChip(
+                      label: Text(_formatSpeed(v)),
+                      selected: (_speed - v).abs() < 0.001,
+                      onSelected: (_) {
+                        Navigator.pop(ctx);
+                        _setSpeed(v);
+                      },
+                    ),
+                  )
+                  .toList(),
+            ),
+            const SizedBox(height: 12),
+          ],
+        ),
+      ),
+    );
   }
 
   void _startProgressTimer() {
@@ -1912,26 +2197,276 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _saveProgress(VideoPlayerController c) async {
-    final prefs = await SharedPreferences.getInstance();
-    final ep = _currentEpisode;
-    await prefs.setDouble(
-      'progress_${widget.dramaId}_$ep',
-      c.value.position.inSeconds.toDouble(),
-    );
-    await prefs.setInt('last_drama_id', widget.dramaId);
-    await prefs.setInt('last_episode', ep);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ep = _currentEpisode;
+      await prefs.setDouble(
+        'progress_${widget.dramaId}_$ep',
+        c.value.position.inSeconds.toDouble(),
+      );
+      await prefs.setInt('last_drama_id', widget.dramaId);
+      await prefs.setInt('last_episode', ep);
+    } catch (_) {}
   }
 
   @override
   void dispose() {
+    _hideControlsTimer?.cancel();
     _timer?.cancel();
     _controller?.removeListener(_onPlayerValue);
     _controller?.dispose();
+    if (_fullscreen) {
+      SystemChrome.setPreferredOrientations(<DeviceOrientation>[
+        DeviceOrientation.portraitUp,
+      ]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     super.dispose();
+  }
+
+  Widget _buildVideoSurface(
+    VideoPlayerController c, {
+    required bool fullscreen,
+  }) {
+    final ratio = c.value.aspectRatio > 0 ? c.value.aspectRatio : 16 / 9;
+    if (!fullscreen) {
+      return AspectRatio(aspectRatio: ratio, child: VideoPlayer(c));
+    }
+    if (_fitCover) {
+      final size = c.value.size;
+      final w = size.width > 0 ? size.width : 720.0;
+      final h = size.height > 0 ? size.height : 1280.0;
+      return ClipRect(
+        child: SizedBox.expand(
+          child: FittedBox(
+            fit: BoxFit.cover,
+            child: SizedBox(
+              width: w,
+              height: h,
+              child: VideoPlayer(c),
+            ),
+          ),
+        ),
+      );
+    }
+    return Center(
+      child: AspectRatio(aspectRatio: ratio, child: VideoPlayer(c)),
+    );
+  }
+
+  Widget _buildFullscreenOverlay(VideoPlayerController c) {
+    return Container(
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: <Color>[
+            Colors.black54,
+            Colors.transparent,
+            Colors.transparent,
+            Colors.black54,
+          ],
+          stops: <double>[0.0, 0.25, 0.7, 1.0],
+        ),
+      ),
+      child: SafeArea(
+        child: Column(
+          children: [
+            Row(
+              children: [
+                IconButton(
+                  tooltip: '退出全屏',
+                  icon: const Icon(Icons.fullscreen_exit, color: Colors.white),
+                  onPressed: _exitFullscreen,
+                ),
+                Expanded(
+                  child: Text(
+                    '${widget.dramaTitle} · 第$_currentEpisode集',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 15),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () {
+                    _showQualitySheet();
+                    _scheduleHideControls();
+                  },
+                  child: Text(
+                    _qualityLabel(_quality),
+                    style: const TextStyle(color: Colors.amber),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () {
+                    _showSpeedSheet();
+                    _scheduleHideControls();
+                  },
+                  child: Text(
+                    _formatSpeed(_speed),
+                    style: const TextStyle(color: Colors.amber),
+                  ),
+                ),
+                IconButton(
+                  tooltip: _fitCover ? '适应屏幕' : '铺满屏幕',
+                  icon: Icon(
+                    _fitCover ? Icons.fit_screen : Icons.crop_free,
+                    color: Colors.white,
+                  ),
+                  onPressed: () {
+                    setState(() => _fitCover = !_fitCover);
+                    _scheduleHideControls();
+                  },
+                ),
+              ],
+            ),
+            const Spacer(),
+            ValueListenableBuilder<VideoPlayerValue>(
+              valueListenable: c,
+              builder: (context, v, _) {
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      iconSize: 38,
+                      icon: const Icon(Icons.replay_10, color: Colors.white),
+                      onPressed: () {
+                        c.seekTo(v.position - const Duration(seconds: 10));
+                        _scheduleHideControls();
+                      },
+                    ),
+                    IconButton(
+                      iconSize: 56,
+                      icon: Icon(
+                        v.isPlaying
+                            ? Icons.pause_circle_filled
+                            : Icons.play_circle_filled,
+                        color: Colors.white,
+                      ),
+                      onPressed: () => _togglePlay(c),
+                    ),
+                    IconButton(
+                      iconSize: 38,
+                      icon: const Icon(Icons.forward_10, color: Colors.white),
+                      onPressed: () {
+                        c.seekTo(v.position + const Duration(seconds: 10));
+                        _scheduleHideControls();
+                      },
+                    ),
+                    if (_index < _episodes.length - 1)
+                      IconButton(
+                        iconSize: 34,
+                        tooltip: '下一集',
+                        icon: const Icon(Icons.skip_next, color: Colors.white),
+                        onPressed: _nextEpisode,
+                      ),
+                  ],
+                );
+              },
+            ),
+            const Spacer(),
+            ValueListenableBuilder<VideoPlayerValue>(
+              valueListenable: c,
+              builder: (context, v, _) {
+                final dur = v.duration.inMilliseconds <= 0
+                    ? 1
+                    : v.duration.inMilliseconds;
+                final pos =
+                    v.position.inMilliseconds.clamp(0, dur).toDouble();
+                return Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      Text(
+                        _fmtDuration(v.position),
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          value: pos,
+                          min: 0,
+                          max: dur.toDouble(),
+                          onChanged: (val) {
+                            c.seekTo(Duration(milliseconds: val.round()));
+                          },
+                          onChangeEnd: (_) => _scheduleHideControls(),
+                        ),
+                      ),
+                      Text(
+                        _fmtDuration(v.duration),
+                        style:
+                            const TextStyle(color: Colors.white, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 4),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFullscreen() {
+    final c = _controller;
+    return PopScope<Object?>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) _exitFullscreen();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: c == null || _loading || _error != null
+            ? Stack(
+                children: [
+                  Center(
+                    child: _loading
+                        ? const CircularProgressIndicator()
+                        : Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Text(
+                              _error ?? '播放器未就绪',
+                              style: const TextStyle(color: Colors.white),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                  ),
+                  SafeArea(
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: IconButton(
+                        tooltip: '退出全屏',
+                        icon: const Icon(
+                          Icons.fullscreen_exit,
+                          color: Colors.white,
+                        ),
+                        onPressed: _exitFullscreen,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            : GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _toggleControls,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    _buildVideoSurface(c, fullscreen: true),
+                    if (_controlsVisible) _buildFullscreenOverlay(c),
+                  ],
+                ),
+              ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_fullscreen) return _buildFullscreen();
     final c = _controller;
     final hasNext = _index < _episodes.length - 1;
     return Scaffold(
@@ -1941,6 +2476,18 @@ class _PlayerPageState extends State<PlayerPage> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
+        actions: [
+          IconButton(
+            tooltip: '刷新本集',
+            icon: const Icon(Icons.refresh),
+            onPressed: _loading
+                ? null
+                : () {
+                    _streams = <String, String>{};
+                    _initPlayer(refetch: true);
+                  },
+          ),
+        ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
@@ -1951,13 +2498,19 @@ class _PlayerPageState extends State<PlayerPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Icon(Icons.error_outline,
-                            size: 48, color: Colors.white54),
+                        const Icon(
+                          Icons.error_outline,
+                          size: 48,
+                          color: Colors.white54,
+                        ),
                         const SizedBox(height: 12),
                         Text(_error!, textAlign: TextAlign.center),
                         const SizedBox(height: 16),
                         ElevatedButton(
-                          onPressed: _initPlayer,
+                          onPressed: () {
+                            _streams = <String, String>{};
+                            _initPlayer(refetch: true);
+                          },
                           child: const Text('重试'),
                         ),
                       ],
@@ -1968,46 +2521,68 @@ class _PlayerPageState extends State<PlayerPage> {
                   ? const Center(child: Text('播放器未就绪'))
                   : Column(
                       children: [
-                        AspectRatio(
-                          aspectRatio: c.value.aspectRatio > 0
-                              ? c.value.aspectRatio
-                              : 16 / 9,
-                          child: VideoPlayer(c),
+                        _buildVideoSurface(c, fullscreen: false),
+                        VideoProgressIndicator(
+                          c,
+                          allowScrubbing: true,
+                          padding: const EdgeInsets.symmetric(vertical: 6),
                         ),
-                        VideoProgressIndicator(c, allowScrubbing: true),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                          children: [
-                            IconButton(
-                              icon: const Icon(Icons.replay_10),
-                              onPressed: () => c.seekTo(
-                                c.value.position - const Duration(seconds: 10),
+                        ValueListenableBuilder<VideoPlayerValue>(
+                          valueListenable: c,
+                          builder: (context, v, _) => Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              IconButton(
+                                icon: const Icon(Icons.replay_10),
+                                onPressed: () => c.seekTo(
+                                  v.position - const Duration(seconds: 10),
+                                ),
                               ),
-                            ),
-                            IconButton(
-                              icon: Icon(
-                                c.value.isPlaying
-                                    ? Icons.pause
-                                    : Icons.play_arrow,
+                              IconButton(
+                                iconSize: 36,
+                                icon: Icon(
+                                  v.isPlaying
+                                      ? Icons.pause
+                                      : Icons.play_arrow,
+                                ),
+                                onPressed: () => _togglePlay(c),
                               ),
-                              onPressed: () {
-                                setState(() {
-                                  c.value.isPlaying ? c.pause() : c.play();
-                                });
-                              },
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.forward_10),
-                              onPressed: () => c.seekTo(
-                                c.value.position + const Duration(seconds: 10),
+                              IconButton(
+                                icon: const Icon(Icons.forward_10),
+                                onPressed: () => c.seekTo(
+                                  v.position + const Duration(seconds: 10),
+                                ),
                               ),
-                            ),
-                            IconButton(
-                              tooltip: '下一集',
-                              icon: const Icon(Icons.skip_next),
-                              onPressed: hasNext ? _nextEpisode : null,
-                            ),
-                          ],
+                              IconButton(
+                                tooltip: '下一集',
+                                icon: const Icon(Icons.skip_next),
+                                onPressed: hasNext ? _nextEpisode : null,
+                              ),
+                            ],
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                            children: [
+                              TextButton.icon(
+                                onPressed: _showQualitySheet,
+                                icon: const Icon(Icons.hd_outlined, size: 18),
+                                label: Text(_qualityLabel(_quality)),
+                              ),
+                              TextButton.icon(
+                                onPressed: _showSpeedSheet,
+                                icon: const Icon(Icons.speed, size: 18),
+                                label: Text(_formatSpeed(_speed)),
+                              ),
+                              TextButton.icon(
+                                onPressed: _enterFullscreen,
+                                icon: const Icon(Icons.fullscreen, size: 18),
+                                label: const Text('全屏'),
+                              ),
+                            ],
+                          ),
                         ),
                         if (hasNext)
                           TextButton.icon(
